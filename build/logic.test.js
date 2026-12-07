@@ -3,7 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const logic = fs.readFileSync(path.join(__dirname, "logic.js"), "utf8");
 const window = { localStorage: { _d: {}, setItem(k, v) { this._d[k] = v; }, getItem(k) { return this._d[k] == null ? null : this._d[k]; }, removeItem(k) { delete this._d[k]; } } };
-const api = new Function("window", logic + "\nreturn { phaseFor, sessionFor, liftList, runPlan, defState, addDays, deriveProgress, reconcile, settleSession, workingWeight };")(window);
+const api = new Function("window", logic + "\nreturn { phaseFor, sessionFor, liftList, runPlan, defState, addDays, deriveProgress, reconcile, settleSession, workingWeight, platesFor, plateLine, applySwaps, loggedLifts };")(window);
 
 let failed = 0;
 function assert(cond, msg) {
@@ -167,6 +167,52 @@ function doneDay(phase, exs) {
   const out = api.reconcile(st);
   assert(out.days["2026-11-15"].note === "keep me" && out.days["2026-11-15"].runAct.dist === 2, "run history survives reconcile");
   assert(out.v === 2, "state version stays v2");
+}
+
+{
+  const plates = [45, 35, 25, 10, 5, 2.5];
+  eq(api.platesFor(135, 45, plates).plates, [45], "135 lb is a 45 per side");
+  eq(api.platesFor(180, 45, plates).plates, [45, 10, 10, 2.5], "180 lb is 45 + two 10s + 2.5 per side");
+  eq(api.platesFor(45, 45, plates).plates, [], "an empty bar has no plates");
+  const st = fresh();
+  assert(api.plateLine(135, st.settings).indexOf("Each side: 45 lb") === 0, "plate text for bench");
+  const old = fresh();
+  delete old.settings.bar;
+  delete old.settings.plates;
+  const kept = JSON.stringify(old.days);
+  const out = api.reconcile(old);
+  assert(JSON.stringify(out.days) === kept, "adding plate defaults does not touch logs");
+  eq(out.settings.bar, 45, "old backup gets a 45 lb bar");
+  assert(out.settings.plates.indexOf(2.5) >= 0, "old backup gets standard plates");
+}
+
+{
+  const st = fresh();
+  st.days["2026-11-16"] = doneDay("B", [{ pe: pe("rdl", "Romanian deadlift", 10), sets: sets([[8, 185], [8, 185], [8, 185]]) }]);
+  st.days["2026-11-26"] = doneDay("B", [{ pe: pe("bench", "Bench press", 10), sets: sets([[10, 135], [8, 135], [6, 135]]) }]);
+  const prog = api.deriveProgress(st);
+  const ctx = { phase: "B", steps: prog.steps, anchors: prog.anchors, perf: prog.perf, light: false, deload: false };
+  const raw = api.liftList("legs", st.settings, ctx);
+  const swapped = api.applySwaps(raw, { rdl: "xdbrdl" }, ctx);
+  const db = swapped.find((e) => e.id === "xdbrdl");
+  assert(db && db.swappedFrom === "Romanian deadlift", "swap shows the substitute");
+  assert(!swapped.some((e) => e.id === "rdl"), "the planned exercise is not also listed");
+  assert(db.anchored === false, "a new substitute is only a suggestion");
+  st.days["2026-12-12"] = doneDay("B", [{ pe: { id: "xdbrdl", name: "Dumbbell Romanian deadlift", sets: 3, reps: 10, w: 40, kind: "db", load: "40 lb each hand" }, sets: sets([[10, 40], [10, 40], [10, 40]]) }]);
+  const prog2 = api.deriveProgress(st);
+  eq(prog2.anchors["B:rdl"], prog.anchors["B:rdl"], "substitute does not move the original benchmark");
+  eq(prog2.steps["B:rdl"], prog.steps["B:rdl"], "substitute does not move the original step");
+  eq(prog2.anchors["B:xdbrdl"], 40, "substitute keeps its own benchmark");
+  const again = api.applySwaps(api.liftList("legs", st.settings, { ...ctx, steps: prog2.steps, anchors: prog2.anchors, perf: prog2.perf }), { rdl: "xdbrdl" }, { ...ctx, steps: prog2.steps, anchors: prog2.anchors, perf: prog2.perf });
+  eq(again.find((e) => e.id === "xdbrdl").w, 45, "next time the substitute progresses from what he logged");
+  const back = api.applySwaps(api.liftList("legs", st.settings, { ...ctx, steps: prog2.steps, anchors: prog2.anchors }), {}, { ...ctx, steps: prog2.steps, anchors: prog2.anchors });
+  eq(back.find((e) => e.id === "rdl").w, raw.find((e) => e.id === "rdl").w, "removing the swap restores the original weight");
+  const lifts = api.loggedLifts(st);
+  const rdl = lifts.find((x) => x.id === "rdl");
+  const dumb = lifts.find((x) => x.id === "xdbrdl");
+  assert(rdl && rdl.points.length === 1 && rdl.points[0].w === 185, "chart uses the logged working weight");
+  assert(dumb && dumb.points[0].w === 40, "chart includes a swapped exercise separately");
+  assert(JSON.stringify(st).indexOf("github_pat") < 0 && JSON.stringify(st).indexOf("token") < 0, "workout state has no backup token");
 }
 
 if (failed) { console.error(failed + " failed"); process.exit(1); }

@@ -80,3 +80,12 @@ td{padding:8px 6px;border-bottom:1px solid var(--subtle);vertical-align:top}
 .stretch.on .t2{color:var(--ter);text-decoration:line-through}
 .chk{flex:0 0 auto;width:44px;height:44px;border-radius:12px;border:2px solid var(--border);background:transparent;font-size:20px;font-weight:700;color:var(--onPrimary)}
 .chk.on{background:var(--ok);border-color:var(--ok)}
+details.swap summary{cursor:pointer;color:var(--accent);font-size:15px;min-height:44px;display:flex;align-items:center}
+details.swap .row{margin-top:4px}
+.help{margin:0;padding-left:18px;color:var(--sub);font-size:15px}
+.help li{margin:4px 0}
+.restbar{position:fixed;left:0;right:0;bottom:0;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px calc(14px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));background:var(--card);border-top:1px solid var(--border);box-shadow:0 -6px 20px rgba(0,0,0,.16)}
+.restbar .clock{font-size:32px;font-weight:750;font-variant-numeric:tabular-nums;line-height:1}
+.restbar.go{background:var(--accent);color:#fff}
+.restbar.go .tiny{color:#fff}
+#app.hasrest .wrap{padding-bottom:calc(128px + env(safe-area-inset-bottom))}

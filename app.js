@@ -44,7 +44,7 @@ const numOr = (s, fb) => {
 };
 function defState(today) {
   const dow = parse(today).getDay();
-  return { v: 2, settings: { dl: 370, benchW: 135, benchR: 16, row1: 165, pull: 18, pace: 570, longBase: 3.5, start: addDays(today, -dow), startPhase: "B", saunaDefault: false, poolDefault: false }, pushes: [], days: {}, steps: {}, misses: {}, runLv: {} };
+  return { v: 2, settings: { dl: 370, benchW: 135, benchR: 16, row1: 165, pull: 18, pace: 570, longBase: 3.5, start: addDays(today, -dow), startPhase: "B", saunaDefault: false, poolDefault: false, bar: 45, plates: [45, 35, 25, 10, 5, 2.5] }, pushes: [], days: {}, steps: {}, misses: {}, runLv: {}, rest: {} };
 }
 function loadState(today) {
   let s = defState(today);
@@ -247,7 +247,171 @@ function deriveProgress(st) {
 }
 function reconcile(st) {
   const prog = deriveProgress(st);
-  return { ...st, steps: prog.steps, misses: prog.misses };
+  const plates = st.settings.plates && st.settings.plates.length ? st.settings.plates : [45, 35, 25, 10, 5, 2.5];
+  const bar = st.settings.bar > 0 ? st.settings.bar : 45;
+  return { ...st, steps: prog.steps, misses: prog.misses, rest: st.rest || {}, settings: { ...st.settings, bar, plates } };
+}
+const DEFAULT_PLATES = [45, 35, 25, 10, 5, 2.5];
+function platesOf(s) {
+  return s.plates && s.plates.length ? s.plates : DEFAULT_PLATES;
+}
+function parsePlates(text) {
+  const xs = text.split(/[^0-9.]+/).map(Number).filter((n) => n > 0 && n <= 100 && isFinite(n));
+  const uniq = [];
+  xs.forEach((n) => {
+    if (uniq.indexOf(n) < 0) uniq.push(n);
+  });
+  return uniq.length ? uniq.sort((a, b) => b - a) : DEFAULT_PLATES.slice();
+}
+function platesFor(total, bar, plates) {
+  const side = (total - bar) / 2;
+  if (!(side > 0)) return { side: 0, plates: [], left: 0 };
+  const have = plates.filter((p) => p > 0).slice().sort((a, b) => b - a);
+  const used = [];
+  let rem = side;
+  have.forEach((p) => {
+    let guard = 0;
+    while (rem + 1e-6 >= p && guard < 10) {
+      used.push(p);
+      rem -= p;
+      guard++;
+    }
+  });
+  const left = Math.round(rem * 10) / 10;
+  return { side, plates: used, left: left < 0.05 ? 0 : left };
+}
+function plateLine(total, s) {
+  const bar = s.bar > 0 ? s.bar : 45;
+  const r = platesFor(total, bar, platesOf(s));
+  if (!(total > bar)) return `Bar only (${bar} lb)`;
+  if (!r.plates.length) return `Each side: ${r.side} lb, no plate matches`;
+  const seen = [];
+  const counts = {};
+  r.plates.forEach((p) => {
+    const k = String(p);
+    counts[k] = (counts[k] || 0) + 1;
+    if (seen.indexOf(k) < 0) seen.push(k);
+  });
+  const list = seen.map((k) => counts[k] > 1 ? `${counts[k]}\xD7${k}` : k).join(" + ");
+  return `Each side: ${list} lb${r.left ? ` \xB7 ${r.left} lb left over` : ""}`;
+}
+const SWAPS = {
+  dl: [{ id: "xtrapdl", name: "Trap-bar deadlift", kind: "lb" }, { id: "xdbrdl", name: "Dumbbell Romanian deadlift", kind: "db" }],
+  rdl: [{ id: "xdbrdl", name: "Dumbbell Romanian deadlift", kind: "db" }, { id: "xgm", name: "Good morning", kind: "lb" }, { id: "xbackext", name: "Back extension", kind: "bw" }],
+  bss: [{ id: "xlunge", name: "Walking lunge", kind: "db", perLeg: true }, { id: "xgoblet", name: "Goblet squat", kind: "db" }, { id: "xlegpress", name: "Leg press", kind: "lb" }],
+  curl: [{ id: "xseatcurl", name: "Seated leg curl", kind: "lb" }, { id: "xnordic", name: "Nordic curl", kind: "bw" }],
+  ext: [{ id: "xlegpress", name: "Leg press", kind: "lb" }, { id: "xsissy", name: "Sissy squat", kind: "bw" }],
+  calf: [{ id: "xdbcalf", name: "Dumbbell calf raise", kind: "db" }, { id: "xseatcalf", name: "Seated calf raise", kind: "lb" }],
+  bench: [{ id: "xdbbench", name: "Dumbbell bench press", kind: "db" }, { id: "xmachbench", name: "Machine chest press", kind: "lb" }],
+  pull: [{ id: "xlatpull", name: "Lat pulldown", kind: "lb" }, { id: "xinvrow", name: "Inverted row", kind: "bw" }],
+  pullbw: [{ id: "xlatpull", name: "Lat pulldown", kind: "lb" }, { id: "xinvrow", name: "Inverted row", kind: "bw" }],
+  row: [{ id: "xdbrow", name: "One-arm dumbbell row", kind: "db" }, { id: "xcablerow", name: "Seated cable row", kind: "lb" }],
+  incl: [{ id: "xdbbench", name: "Dumbbell bench press", kind: "db" }, { id: "xmachincl", name: "Machine incline press", kind: "lb" }],
+  lat: [{ id: "xcablelat", name: "Cable lateral raise", kind: "lb" }],
+  dip: [{ id: "xmachdip", name: "Machine dip", kind: "lb" }, { id: "xpushup", name: "Push-up", kind: "bw" }],
+  dipbw: [{ id: "xmachdip", name: "Machine dip", kind: "lb" }, { id: "xpushup", name: "Push-up", kind: "bw" }],
+  ohe: [{ id: "xpushdown", name: "Triceps pushdown", kind: "lb" }, { id: "xskull", name: "Skull crusher", kind: "lb" }],
+  icurl: [{ id: "xhammer", name: "Hammer curl", kind: "db" }, { id: "xcablecurl", name: "Cable curl", kind: "lb" }],
+  pcurl: [{ id: "xbarcurl", name: "Barbell curl", kind: "lb" }, { id: "xcablecurl", name: "Cable curl", kind: "lb" }],
+  scalf: [{ id: "xdbcalf", name: "Dumbbell calf raise", kind: "db" }, { id: "xcalfstand", name: "Standing calf raise", kind: "lb" }]
+};
+function altsFor(id) {
+  return SWAPS[id] || [];
+}
+function swapGuess(ex, alt) {
+  const src = ex.w || 0;
+  if (alt.kind === "bw" || alt.kind === "fixed") return 0;
+  if (src <= 0) return alt.kind === "db" ? 15 : 45;
+  if (alt.kind === ex.kind) return src;
+  if (ex.kind === "lb" && alt.kind === "db") return Math.max(5, floor5(src * 0.25));
+  if (ex.kind === "db" && alt.kind === "lb") return Math.max(5, r5(src * 2));
+  return Math.max(5, floor5(src * 0.5));
+}
+function swappedEx(ex, alt, c) {
+  const key = `${c.phase}:${alt.id}`;
+  const step = c.steps[key] || 0;
+  const anchor = c.anchors ? c.anchors[key] : void 0;
+  const anchored = anchor !== void 0;
+  const prog = alt.kind === "bw" ? "r" : "w";
+  let repsN = ex.repsN;
+  let w = null;
+  let load = "Bodyweight";
+  let baseW = 0;
+  if (prog === "r") {
+    repsN = Math.max(3, ex.repsN + step);
+    load = "Bodyweight";
+  } else {
+    const perf = !anchored && c.perf ? c.perf[alt.id] : void 0;
+    if (anchored) {
+      baseW = anchor;
+      w = Math.max(5, baseW + 5 * step);
+      if (c.deload) w = Math.max(5, r5(w * 0.9));
+      if (c.light) w = Math.max(5, r5(w * 0.9));
+    } else if (perf) {
+      baseW = fromPerf(perf, Math.max(1, ex.repsN));
+      w = baseW;
+      if (c.deload) w = Math.max(5, r5(w * 0.9));
+      if (c.light) w = Math.max(5, r5(w * 0.9));
+    } else {
+      baseW = swapGuess(ex, alt);
+      w = baseW;
+    }
+    load = alt.kind === "lb" ? `${w} lb` : alt.kind === "db" ? `${w} lb each hand` : `+${w} lb`;
+  }
+  const restSec = ex.restSec;
+  const rest = restSec >= 120 && restSec % 60 === 0 ? `${restSec / 60} min` : `${restSec} s`;
+  return {
+    id: alt.id,
+    name: alt.name,
+    sets: ex.sets,
+    repsN,
+    reps: `${repsN}${alt.perLeg ? "/leg" : ""}`,
+    load,
+    w,
+    baseW,
+    kind: alt.kind,
+    rest,
+    restSec,
+    note: `Instead of ${ex.name}.`,
+    prog,
+    perLeg: alt.perLeg,
+    anchored: prog === "w" && anchored,
+    planId: ex.planId || ex.id,
+    swappedFrom: ex.name
+  };
+}
+function applySwaps(list, swaps, c) {
+  const sw = swaps || {};
+  return list.map((ex) => {
+    const base = { ...ex, planId: ex.planId || ex.id };
+    const altId = sw[base.planId || base.id];
+    if (!altId) return base;
+    const alt = (SWAPS[base.planId || base.id] || []).find((a) => a.id === altId);
+    return alt ? swappedEx(base, alt, c) : base;
+  });
+}
+function loggedLifts(st) {
+  const map = {};
+  Object.keys(st.days).filter((d) => {
+    const x = st.days[d];
+    return x.status === "done" && !!x.planned;
+  }).sort().forEach((d) => {
+    const day = st.days[d];
+    (day.planned ? day.planned.ex : []).forEach((pe) => {
+      if (pe.kind !== "lb" && pe.kind !== "db" && pe.kind !== "add") return;
+      const sets = (day.final || {})[pe.id] || [];
+      const w = workingWeight(sets);
+      if (w === null) return;
+      let best = 0;
+      sets.forEach((s) => {
+        if (s.w && s.r > 0) best = Math.max(best, s.w * (1 + s.r / 30));
+      });
+      if (!map[pe.id]) map[pe.id] = { id: pe.id, name: pe.name, points: [] };
+      map[pe.id].name = pe.name;
+      map[pe.id].points.push({ date: d, w, e1: Math.round(best) });
+    });
+  });
+  return Object.keys(map).map((k) => map[k]).sort((a, b) => a.name.localeCompare(b.name));
 }
 function mk(o, c) {
   const step = c.steps[`${c.phase}:${o.id}`] || 0;
@@ -439,7 +603,8 @@ const fill = (vals) => {
 const wkLabel = (i, n, w) => n <= 8 || i === 0 || i === n - 1 || i % Math.ceil(n / 5) === 0 ? `W${w}` : "";
 "use strict";
 function toDrafts(s) {
-  return { dl: String(s.dl), benchW: String(s.benchW), benchR: String(s.benchR), row1: String(s.row1), pull: String(s.pull), pace: fmtPace(s.pace), longBase: String(s.longBase), start: s.start };
+  const plates = s.plates && s.plates.length ? s.plates : [45, 35, 25, 10, 5, 2.5];
+  return { dl: String(s.dl), benchW: String(s.benchW), benchR: String(s.benchR), row1: String(s.row1), pull: String(s.pull), pace: fmtPace(s.pace), longBase: String(s.longBase), start: s.start, bar: String(s.bar || 45), plates: plates.join(", ") };
 }
 WARM.long = ""; /* run card already includes the warm-up */
 /* ---------- Mobility & static stretching ---------- */
@@ -503,9 +668,14 @@ let sel = nextPending(today, st);
 let view = "day";
 let tab = "progress";
 let liftMetric = "e1";
+let chartId = "";
+let chartMetric = "w";
 let histSel = "";
 let msg = "";
 let confirmReset = false;
+let rest = null;
+let audioCtx = null;
+const REMOTE_KEY = "kurt-gym-plan-remote";
 
 function save() {
   if (!storageOk) return;
@@ -524,7 +694,13 @@ function planFor(d) {
   const light = !!day.light;
   const sauna = day.sauna !== undefined ? day.sauna : s.saunaDefault;
   const pool = day.pool !== undefined ? day.pool : s.poolDefault;
-  const ex = liftList(key, s, { phase: ph.phase, steps: prog.steps, anchors: prog.anchors, perf: prog.perf, light, deload: ph.deload });
+  const ctx = { phase: ph.phase, steps: prog.steps, anchors: prog.anchors, perf: prog.perf, light, deload: ph.deload };
+  const ex = applySwaps(liftList(key, s, ctx), day.swaps, ctx).map((e) => {
+    const sec = (st.rest || {})[e.id];
+    if (!sec || sec < 15) return e;
+    const rest = sec >= 120 && sec % 60 === 0 ? `${sec / 60} min` : `${sec} s`;
+    return { ...e, restSec: sec, rest };
+  });
   const run = runPlan(key, s, st.runLv, light, ph.deload);
   const liftEst = ex.length ? Math.round(8 + ex.reduce((a, e) => a + (e.sets * ((e.perLeg ? 80 : 40) + e.restSec)) / 60, 0)) : 0;
   const est = key === "recovery" ? (pool ? 60 : 65) : ex.length ? Math.round(liftEst / 5) * 5 : Math.round(run.est / 5) * 5;
@@ -594,6 +770,7 @@ function markDone() {
   });
   sel = nextPending(addDays(cur, 1), st);
   render(true);
+  pushBackup(false);
 }
 function undoStatus() {
   setSt((p) => {
@@ -693,7 +870,7 @@ function stripBar() {
 
 function dayView() {
   const P = planFor(sel);
-  const { day, pushed, key, ph, light, sauna, pool, ex, run, est, status, shownKey, off, locked } = P;
+  const { day, pushed, key, ph, light, sauna, pool, ex, run, est, status, shownKey, off, locked, s } = P;
   const sd = parse(sel);
   const rp = run.plan;
   const ri = day.runIn || {};
@@ -725,9 +902,12 @@ function dayView() {
           ${hasW ? `<input class="num" type="number" inputmode="decimal" aria-label="Set ${i + 1} weight" data-set="${e.id}:${i}:w" value="${esc(v.w)}" ${locked ? "disabled" : ""}><span class="tiny">${e.kind === "add" ? "+lb" : "lb"}</span>` : ""}
           <button class="pill ${v.done ? "on" : ""}" data-action="log" data-ex="${e.id}" data-i="${i}" data-logbtn="${e.id}:${i}" ${locked ? "disabled" : ""}>${v.done ? "\u2713" : "Log"}</button></div>`;
       }
+      const plates = e.kind === "lb" && e.w ? `<div class="sm">${esc(plateLine(e.w, s))}</div>` : "";
+      const alts = altsFor(e.planId || e.id);
+      const swap = !locked && alts.length ? `<details class="swap"><summary>Swap exercise</summary><div class="row">${e.swappedFrom ? `<button class="pill" data-action="swap" data-from="${esc(e.planId || e.id)}" data-to="">Planned: ${esc(e.swappedFrom)}</button>` : ""}${alts.map((a) => `<button class="pill ${a.id === e.id ? "on" : ""}" data-action="swap" data-from="${esc(e.planId || e.id)}" data-to="${esc(a.id)}">${esc(a.name)}</button>`).join("")}</div></details>` : "";
       h += `<section class="card"><div class="h3">${esc(e.name)}</div><div class="t2">${e.sets} x ${esc(e.reps)} @ ${esc(e.load)}</div>
-        <div class="sm">Rest ${esc(e.rest)} \u00b7 ${esc(deltaText(P, e))}</div>${lt ? `<div class="sm">${esc(lt)}</div>` : ""}${e.note ? `<div class="tiny">${esc(e.note)}</div>` : ""}
-        <div class="sets">${sets}</div></section>`;
+        ${plates}<div class="sm">Rest ${esc(e.rest)} \u00b7 ${esc(deltaText(P, e))}</div>${lt ? `<div class="sm">${esc(lt)}</div>` : ""}${e.note ? `<div class="tiny">${esc(e.note)}</div>` : ""}
+        ${swap}<div class="sets">${sets}</div></section>`;
     });
     if (run.lines.length) { const rd = runDelta(P); h += `<section class="card"><div class="lbl">${esc(NAMES[key])}</div>${lineList(run.lines)}${rd ? `<div class="sm">${esc(rd)}</div>` : ""}</section>`; }
     if (rp) {
@@ -836,6 +1016,17 @@ function menuView() {
         ${weeks.length >= 2 && liftSeries.length ? lineChart(weeks.map((w, i) => wkLabel(i, weeks.length, w)), liftSeries, null, "lb") : ""}
         ${table(["Lift", "Top set", "Est. 1RM", "Week"], latest)}</section>`;
     }
+    const perLift = loggedLifts(st);
+    if (perLift.length) {
+      if (!chartId || !perLift.some((x) => x.id === chartId)) chartId = perLift.some((x) => x.id === "bench") ? "bench" : perLift[0].id;
+      const cur = perLift.find((x) => x.id === chartId) || perLift[0];
+      const labels = cur.points.map((p, i, a) => (i === 0 || i === a.length - 1 || a.length <= 8 ? short(p.date).replace(/^\w+ /, "") : ""));
+      const values = cur.points.map((p) => chartMetric === "e1" ? p.e1 : p.w);
+      h += `<section class="card" id="strength"><div class="h3">Strength</div><div class="tiny">Each dot is a workout. Weight is what you actually used. Est. 1RM uses your best set that day.</div>
+        <label class="field"><span>Exercise</span><select data-change="chart">${perLift.map((x) => `<option value="${esc(x.id)}" ${x.id === cur.id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>
+        <div class="segs">${segBtn("chartmetric", "w", chartMetric, "Weight")}${segBtn("chartmetric", "e1", chartMetric, "Est. 1RM")}</div>
+        ${cur.points.length >= 2 ? lineChart(labels, [{ label: chartMetric === "e1" ? "Est. 1RM" : "Working weight", values }], null, "lb") : `<div class="sm">${cur.points[0].w} lb on ${short(cur.points[0].date)}. One more session and this becomes a line.</div>`}</section>`;
+    }
     const pullPts = weeks.filter((w) => aggs[w] && aggs[w].pull !== undefined).map((w) => ({ label: `W${w}`, value: aggs[w].pull || 0, display: `${aggs[w].pull}` }));
     if (pullPts.length) h += `<section class="card"><div class="h3">Pull-ups, best set</div><div class="tiny">Reps. Strength blocks use weighted pull-ups, so reps run lower there.</div>${colChart(pullPts)}</section>`;
     const volPts = weeks.map((w) => { const v = aggs[w] ? Math.round(aggs[w].vol) : 0; return { label: `W${w}`, value: v, display: v >= 1000 ? `${Math.round(v / 100) / 10}k` : `${v}` }; }).filter((x) => x.value > 0);
@@ -887,6 +1078,8 @@ function menuView() {
       ${field("Easy run pace (min:sec per mile)", "s-pace", dr.pace, 'inputmode="numeric"')}
       ${field("Starting long run (miles)", "s-longBase", dr.longBase, 'type="number" inputmode="decimal"')}
       ${field("Plan start date, day 1 = long run", "s-start", dr.start, 'type="date"')}
+      ${field("Barbell (lb)", "s-bar", dr.bar, 'type="number" inputmode="decimal"')}
+      ${field("Plates, heaviest first", "s-plates", dr.plates, 'inputmode="decimal"')}
       <button class="big primary" data-action="savesettings">Save numbers</button>${msg ? `<div class="sm">${esc(msg)}</div>` : ""}
       <label class="field"><span>First 4-week block</span><select data-change="phase"><option value="B" ${s.startPhase === "B" ? "selected" : ""}>Hypertrophy (8-15 reps)</option><option value="A" ${s.startPhase === "A" ? "selected" : ""}>Strength (4-8 reps)</option></select></label>
       ${toggleHtml("Sauna usually available", s.saunaDefault, "saunaDef")}${toggleHtml("Pool usually available", s.poolDefault, "poolDef")}</section>`;
@@ -898,6 +1091,15 @@ function menuView() {
       { title: "Run progression", detail: "Hit 90% of the planned distance, tempo minutes, or rounds: the next one steps up about 10%. Short on a normal day: repeat it. Off day: kept if you got 60% or more." },
     ])}</details>`;
     h += `<details class="card"><summary class="h3">Heat and cold safety</summary>${lineList(SAFETY)}</details>`;
+    const cloud = loadRemote();
+    const cloudWhen = cloud.lastOk ? `Last off-phone backup: ${cloud.lastOk.replace("T", " ").slice(0, 16)}.` : "No off-phone backup yet.";
+    h += `<section class="card" id="cloud"><div class="h3">Automatic backup</div>
+      <div class="sm">After each workout, and once a day, a copy is saved to a private GitHub repo. The token stays on this phone only. It is not in the backup file. Back up now replaces the copy in the repo.</div>
+      <ol class="help"><li>On GitHub, create a private repository, for example gym-plan-backup.</li><li>Create a fine-grained token with Contents set to Read and write, for that repo only.</li><li>Paste yourname/gym-plan-backup and the token here.</li></ol>
+      ${field("Private repo", "c-repo", cloud.repo || "", 'autocapitalize="off" autocomplete="off" placeholder="yourname/gym-plan-backup"')}
+      ${field(cloud.token ? "Token (saved on this phone)" : "Token", "c-token", "", 'type="password" autocomplete="off" placeholder="' + (cloud.token ? "Leave blank to keep the saved token" : "Paste token") + '"')}
+      <div class="row"><button class="sbtn" data-action="savecloud">Save backup setup</button><button class="sbtn" data-action="backupnow">Back up now</button><button class="sbtn" data-action="cloudrestore">Restore cloud backup</button></div>
+      <div class="sm">${esc(cloudWhen)}${cloud.lastErr ? ` ${esc(cloud.lastErr)}` : ""}</div></section>`;
     h += `<section class="card"><div class="h3">Backup</div>
       <div class="sm">${storageOk ? "Your data is saved on this phone. Download a backup now and then, or to move to a new phone." : "Saving isn't available in this browser. Download a backup before you close the app."}</div>
       <div class="row"><button class="sbtn" data-action="download">Download backup file</button><button class="sbtn" data-action="copy">Copy backup text</button></div>
@@ -909,8 +1111,154 @@ function menuView() {
   return h + `</main>`;
 }
 
+function fmtClock(sec) { return `${Math.floor(sec / 60)}:${pad(Math.max(0, sec) % 60)}`; }
+function restLeft() { return rest ? Math.max(0, Math.ceil((rest.end - Date.now()) / 1000)) : 0; }
+function restHtml() {
+  if (!rest) return "";
+  const left = restLeft();
+  const done = left <= 0;
+  return `<div class="restbar ${done ? "go" : ""}" id="restbar" role="status" aria-live="assertive">
+    <div><div class="clock" data-rest-time>${done ? "Time" : fmtClock(left)}</div><div class="tiny">${esc(rest.name)}</div></div>
+    <div class="row"><button class="pill" data-action="restadj" data-n="-15">\u221215s</button><button class="pill" data-action="restadj" data-n="15">+15s</button><button class="pill" data-action="restskip">${done ? "Done" : "Skip"}</button></div></div>`;
+}
+function paintRest() {
+  const el = document.getElementById("restbar");
+  if (!rest) { if (el) el.remove(); $app.classList.remove("hasrest"); return; }
+  if (!el) { $app.classList.add("hasrest"); $app.insertAdjacentHTML("beforeend", restHtml()); return; }
+  const left = restLeft();
+  const done = left <= 0;
+  el.classList.toggle("go", done);
+  const t = el.querySelector("[data-rest-time]");
+  if (t) t.textContent = done ? "Time" : fmtClock(left);
+  const skip = el.querySelector("[data-action='restskip']");
+  if (skip) skip.textContent = done ? "Done" : "Skip";
+}
+function armAudio() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    audioCtx = audioCtx || new AC();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  } catch (e) { /* sound is optional */ }
+}
+function alertRest() {
+  try {
+    if (navigator.vibrate) navigator.vibrate([180, 80, 180]);
+  } catch (e) { /* iOS has no vibration */ }
+  try {
+    if (!audioCtx) return;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.frequency.value = 880;
+    o.connect(g); g.connect(audioCtx.destination);
+    const t0 = audioCtx.currentTime;
+    g.gain.setValueAtTime(0.001, t0);
+    g.gain.exponentialRampToValueAtTime(0.2, t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.35);
+    o.start(t0); o.stop(t0 + 0.36);
+    const o2 = audioCtx.createOscillator();
+    const g2 = audioCtx.createGain();
+    o2.frequency.value = 1175;
+    o2.connect(g2); g2.connect(audioCtx.destination);
+    g2.gain.setValueAtTime(0.001, t0 + 0.4);
+    g2.gain.exponentialRampToValueAtTime(0.2, t0 + 0.42);
+    g2.gain.exponentialRampToValueAtTime(0.001, t0 + 0.75);
+    o2.start(t0 + 0.4); o2.stop(t0 + 0.76);
+  } catch (e) { /* the on-screen bar is the alert if sound is blocked */ }
+}
+function startRest(e) {
+  const sec = e.restSec || 60;
+  rest = { id: e.id, name: e.name, total: sec, end: Date.now() + sec * 1000, fired: false };
+  $app.classList.add("hasrest");
+}
+function stopRest() { rest = null; paintRest(); }
+function tickRest() {
+  if (!rest) return;
+  const left = restLeft();
+  if (left <= 0 && !rest.fired) { rest.fired = true; alertRest(); }
+  paintRest();
+}
+function loadRemote() {
+  try { const p = JSON.parse(localStorage.getItem(REMOTE_KEY) || ""); if (p && typeof p === "object") return { repo: "", token: "", sha: "", lastOk: "", lastErr: "", ...p }; } catch (e) { /* empty */ }
+  return { repo: "", token: "", sha: "", lastOk: "", lastErr: "" };
+}
+function saveRemote(cfg) { try { localStorage.setItem(REMOTE_KEY, JSON.stringify(cfg)); } catch (e) { /* phone storage full */ } }
+function b64utf8(s) {
+  const bytes = new TextEncoder().encode(s);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+function unb64utf8(s) {
+  const bin = atob(String(s).replace(/\s/g, ""));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+function doneCount(state) { return Object.keys((state && state.days) || {}).filter((d) => state.days[d] && state.days[d].status === "done").length; }
+function maybeDailyBackup() {
+  const cfg = loadRemote();
+  if (!cfg.token || !repoPath(cfg.repo)) return;
+  if ((cfg.lastOk || "").slice(0, 10) === ymd(new Date())) return;
+  pushBackup(false);
+}
+function repoPath(repo) { return String(repo || "").trim().replace(/^https:\/\/github.com\//, "").replace(/\.git$/, "").replace(/\/$/, ""); }
+async function pushBackup(manual) {
+  const cfg = loadRemote();
+  const repo = repoPath(cfg.repo);
+  if (!cfg.token || !repo) { if (manual) { msg = "Add the private repo and token first."; render(); } return; }
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { saveRemote({ ...cfg, lastErr: "Repo should look like yourname/gym-plan-backup." }); if (manual) { msg = "Repo should look like yourname/gym-plan-backup."; render(); } return; }
+  const headers = { Authorization: "Bearer " + cfg.token, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+  const url = `https://api.github.com/repos/${repo}/contents/gym-plan-backup.json`;
+  try {
+    const infoRes = await fetch(`https://api.github.com/repos/${repo}`, { headers });
+    if (infoRes.status === 401 || infoRes.status === 403) throw new Error("Token was rejected. Check that it still has Contents access to that repo.");
+    if (infoRes.status === 404) throw new Error("Repo not found, or the token can't see it. It needs to be private and the token needs Contents access.");
+    const info = await infoRes.json().catch(() => ({}));
+    if (!info.private) throw new Error("That repo is not private, so nothing was uploaded. Create a private repository.");
+    const got = await fetch(url, { headers });
+    if (got.status === 401 || got.status === 403) throw new Error("Token was rejected. Check that it still has Contents access to that repo.");
+    let sha = "";
+    if (got.status === 200) {
+      const j = await got.json();
+      sha = j.sha || "";
+      if (!manual && j.content) {
+        try {
+          const remote = JSON.parse(unb64utf8(j.content));
+          if (doneCount(remote) > doneCount(st)) throw new Error("The phone has fewer workouts than the cloud copy, so this was not overwritten. Use Restore cloud backup if this phone was reset.");
+        } catch (err) { if (err && err.message && err.message.indexOf("fewer workouts") >= 0) throw err; }
+      }
+    } else if (got.status !== 404) throw new Error("GitHub returned " + got.status);
+    const body = { message: "Gym plan backup", content: b64utf8(JSON.stringify(st, null, 1)) };
+    if (sha) body.sha = sha;
+    const put = await fetch(url, { method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const saved = await put.json().catch(() => ({}));
+    if (!put.ok) throw new Error(put.status === 401 ? "Token was rejected." : put.status === 404 ? "Repo not found, or the token can't see it. It needs to be private and the token needs Contents access." : (saved.message || "GitHub returned " + put.status));
+    saveRemote({ ...cfg, repo, sha: saved.content && saved.content.sha || sha, lastOk: new Date().toISOString(), lastErr: "" });
+    if (manual) { msg = "Backed up off the phone."; render(); }
+  } catch (e) {
+    const text = e && e.message ? e.message : "Couldn't reach GitHub.";
+    saveRemote({ ...cfg, repo, lastErr: text });
+    if (manual) { msg = text; render(); }
+  }
+}
+async function pullBackup() {
+  const cfg = loadRemote();
+  const repo = repoPath(cfg.repo);
+  if (!cfg.token || !repo) { msg = "Add the private repo and token first."; render(); return; }
+  const headers = { Authorization: "Bearer " + cfg.token, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+  try {
+    const got = await fetch(`https://api.github.com/repos/${repo}/contents/gym-plan-backup.json`, { headers });
+    if (!got.ok) throw new Error(got.status === 404 ? "No cloud backup in that repo yet." : got.status === 401 ? "Token was rejected." : "GitHub returned " + got.status);
+    const j = await got.json();
+    restoreFrom(unb64utf8(j.content));
+    msg = "Cloud backup restored.";
+    render();
+  } catch (e) { msg = e && e.message ? e.message : "Couldn't restore."; render(); }
+}
 function render(top) {
-  $app.innerHTML = stripBar() + (view === "day" ? dayView() : menuView());
+  $app.innerHTML = stripBar() + (view === "day" ? dayView() : menuView()) + restHtml();
+  $app.classList.toggle("hasrest", !!rest);
   if (top) window.scrollTo(0, 0);
 }
 
@@ -938,7 +1286,18 @@ $app.addEventListener("click", (ev) => {
     case "log": { const p = P(); const e = p.ex.find((x) => x.id === b.dataset.ex); const i = Number(b.dataset.i); const v = setVal(p.day, e, i);
       const row = b.closest(".setrow"); const ins = row.querySelectorAll("input");
       const patch = { done: !v.done }; if (!v.done && ins[0]) { patch.r = ins[0].value; if (ins[1]) patch.w = ins[1].value; }
-      editSet(sel, e, i, patch); render(); break; }
+      editSet(sel, e, i, patch);
+      armAudio();
+      if (!v.done && i < e.sets - 1) startRest(e);
+      else if (v.done) stopRest();
+      render(); break; }
+    case "swap": { const from = b.dataset.from; const to = b.dataset.to || ""; upDay(sel, (d) => { const swaps = { ...(d.swaps || {}) }; const act = { ...(d.act || {}) }; delete act[from]; if (swaps[from]) delete act[swaps[from]]; if (to) { swaps[from] = to; delete act[to]; } else delete swaps[from]; return { ...d, swaps, act }; }); render(); break; }
+    case "restadj": { if (!rest) break; const delta = Number(b.dataset.n) || 0; const cur = ((st.rest || {})[rest.id]) || rest.total; const next = Math.min(300, Math.max(15, cur + delta)); rest.total = next; rest.end += (next - cur) * 1000; rest.fired = restLeft() <= 0; setSt((p) => ({ ...p, rest: { ...(p.rest || {}), [rest.id]: next } })); render(); break; }
+    case "restskip": stopRest(); render(); break;
+    case "savecloud": { const cfg = loadRemote(); const repo = repoPath(document.getElementById("c-repo").value); const typed = document.getElementById("c-token").value.trim(); const token = typed || cfg.token; saveRemote({ ...cfg, repo, token, lastErr: "" }); msg = token && repo ? "Backup setup saved on this phone." : "Enter the repo and token."; render(); break; }
+    case "backupnow": pushBackup(true); break;
+    case "cloudrestore": pullBackup(); break;
+    case "chartmetric": chartMetric = b.dataset.v; render(); break;
     case "feel": { const n = Number(b.dataset.n); upDay(sel, (d) => ({ ...d, feel: d.feel === n ? undefined : n })); render(); break; }
     case "tag": { const t = b.dataset.t; upDay(sel, (d) => { const cur = d.tags || []; const on = cur.indexOf(t) >= 0; return { ...d, tags: on ? cur.filter((x) => x !== t) : [...cur, t] }; }); render(); break; }
     case "light": upDay(sel, (d) => ({ ...d, light: !d.light })); render(); break;
@@ -957,7 +1316,9 @@ $app.addEventListener("click", (ev) => {
       const num = (id, fb) => { const v = Number(g(id)); return isFinite(v) && v > 0 ? v : fb; };
       const pace = parsePace(g("s-pace") || "");
       const start = /^\d{4}-\d{2}-\d{2}$/.test(g("s-start")) ? g("s-start") : s.start;
-      const next = { ...s, dl: num("s-dl", s.dl), benchW: num("s-benchW", s.benchW), benchR: num("s-benchR", s.benchR), row1: num("s-row1", s.row1), pull: num("s-pull", s.pull), longBase: num("s-longBase", s.longBase), pace: pace || s.pace, start };
+      const bar = num("s-bar", s.bar || 45);
+      const plates = parsePlates(g("s-plates") || "");
+      const next = { ...s, dl: num("s-dl", s.dl), benchW: num("s-benchW", s.benchW), benchR: num("s-benchR", s.benchR), row1: num("s-row1", s.row1), pull: num("s-pull", s.pull), longBase: num("s-longBase", s.longBase), pace: pace || s.pace, start, bar, plates };
       setSt((p) => ({ ...p, settings: next })); msg = "Saved. Weights and runs are recalculated."; render(); break; }
     case "download": {
       const blob = new Blob([JSON.stringify(st, null, 1)], { type: "application/json" });
@@ -975,8 +1336,10 @@ $app.addEventListener("input", (ev) => {
     const p = planFor(sel); const e = p.ex.find((x) => x.id === id);
     const row = t.closest(".setrow"); const ins = row.querySelectorAll("input");
     const patch = { done: true, r: ins[0].value }; if (ins[1]) patch.w = ins[1].value;
+    const wasDone = ((p.day.act || {})[id] || [])[i];
     editSet(sel, e, i, patch);
     const btn = row.querySelector("[data-logbtn]"); btn.classList.add("on"); btn.textContent = "\u2713";
+    if (!(wasDone && wasDone.done) && i < e.sets - 1) { armAudio(); startRest(e); paintRest(); }
   } else if (t.dataset.run) {
     const k = t.dataset.run; upDay(sel, (d) => ({ ...d, runIn: { ...(d.runIn || {}), [k]: t.value } }));
     const pe = document.getElementById("pace"); const rp = planFor(sel).run.plan; const ri = (st.days[sel] || {}).runIn || {};
@@ -990,6 +1353,7 @@ $app.addEventListener("change", (ev) => {
   const t = ev.target;
   const c = t.dataset && t.dataset.change;
   if (c === "hist") { histSel = t.value; render(); }
+  else if (c === "chart") { chartId = t.value; render(); }
   else if (c === "phase") { setSt((p) => ({ ...p, settings: { ...p.settings, startPhase: t.value === "A" ? "A" : "B" } })); render(); }
   else if (c === "file" && t.files && t.files[0]) { const r = new FileReader(); r.onload = () => restoreFrom(String(r.result)); r.readAsText(t.files[0]); }
 });
@@ -1010,7 +1374,11 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   const now = ymd(new Date());
   if (now !== today) { today = now; sel = nextPending(today, st); render(true); }
+  tickRest();
+  maybeDailyBackup();
 });
+setInterval(tickRest, 250);
+maybeDailyBackup();
 
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if ("serviceWorker" in navigator && location.protocol !== "file:") window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));

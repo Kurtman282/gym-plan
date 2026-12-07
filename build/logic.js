@@ -42,7 +42,7 @@ const numOr = (s, fb) => {
 };
 function defState(today) {
   const dow = parse(today).getDay();
-  return { v: 2, settings: { dl: 370, benchW: 135, benchR: 16, row1: 165, pull: 18, pace: 570, longBase: 3.5, start: addDays(today, -dow), startPhase: "B", saunaDefault: false, poolDefault: false }, pushes: [], days: {}, steps: {}, misses: {}, runLv: {} };
+  return { v: 2, settings: { dl: 370, benchW: 135, benchR: 16, row1: 165, pull: 18, pace: 570, longBase: 3.5, start: addDays(today, -dow), startPhase: "B", saunaDefault: false, poolDefault: false, bar: 45, plates: [45, 35, 25, 10, 5, 2.5] }, pushes: [], days: {}, steps: {}, misses: {}, runLv: {}, rest: {} };
 }
 function loadState(today) {
   let s = defState(today);
@@ -245,7 +245,171 @@ function deriveProgress(st) {
 }
 function reconcile(st) {
   const prog = deriveProgress(st);
-  return { ...st, steps: prog.steps, misses: prog.misses };
+  const plates = st.settings.plates && st.settings.plates.length ? st.settings.plates : [45, 35, 25, 10, 5, 2.5];
+  const bar = st.settings.bar > 0 ? st.settings.bar : 45;
+  return { ...st, steps: prog.steps, misses: prog.misses, rest: st.rest || {}, settings: { ...st.settings, bar, plates } };
+}
+const DEFAULT_PLATES = [45, 35, 25, 10, 5, 2.5];
+function platesOf(s) {
+  return s.plates && s.plates.length ? s.plates : DEFAULT_PLATES;
+}
+function parsePlates(text) {
+  const xs = text.split(/[^0-9.]+/).map(Number).filter((n) => n > 0 && n <= 100 && isFinite(n));
+  const uniq = [];
+  xs.forEach((n) => {
+    if (uniq.indexOf(n) < 0) uniq.push(n);
+  });
+  return uniq.length ? uniq.sort((a, b) => b - a) : DEFAULT_PLATES.slice();
+}
+function platesFor(total, bar, plates) {
+  const side = (total - bar) / 2;
+  if (!(side > 0)) return { side: 0, plates: [], left: 0 };
+  const have = plates.filter((p) => p > 0).slice().sort((a, b) => b - a);
+  const used = [];
+  let rem = side;
+  have.forEach((p) => {
+    let guard = 0;
+    while (rem + 1e-6 >= p && guard < 10) {
+      used.push(p);
+      rem -= p;
+      guard++;
+    }
+  });
+  const left = Math.round(rem * 10) / 10;
+  return { side, plates: used, left: left < 0.05 ? 0 : left };
+}
+function plateLine(total, s) {
+  const bar = s.bar > 0 ? s.bar : 45;
+  const r = platesFor(total, bar, platesOf(s));
+  if (!(total > bar)) return `Bar only (${bar} lb)`;
+  if (!r.plates.length) return `Each side: ${r.side} lb, no plate matches`;
+  const seen = [];
+  const counts = {};
+  r.plates.forEach((p) => {
+    const k = String(p);
+    counts[k] = (counts[k] || 0) + 1;
+    if (seen.indexOf(k) < 0) seen.push(k);
+  });
+  const list = seen.map((k) => counts[k] > 1 ? `${counts[k]}\xD7${k}` : k).join(" + ");
+  return `Each side: ${list} lb${r.left ? ` \xB7 ${r.left} lb left over` : ""}`;
+}
+const SWAPS = {
+  dl: [{ id: "xtrapdl", name: "Trap-bar deadlift", kind: "lb" }, { id: "xdbrdl", name: "Dumbbell Romanian deadlift", kind: "db" }],
+  rdl: [{ id: "xdbrdl", name: "Dumbbell Romanian deadlift", kind: "db" }, { id: "xgm", name: "Good morning", kind: "lb" }, { id: "xbackext", name: "Back extension", kind: "bw" }],
+  bss: [{ id: "xlunge", name: "Walking lunge", kind: "db", perLeg: true }, { id: "xgoblet", name: "Goblet squat", kind: "db" }, { id: "xlegpress", name: "Leg press", kind: "lb" }],
+  curl: [{ id: "xseatcurl", name: "Seated leg curl", kind: "lb" }, { id: "xnordic", name: "Nordic curl", kind: "bw" }],
+  ext: [{ id: "xlegpress", name: "Leg press", kind: "lb" }, { id: "xsissy", name: "Sissy squat", kind: "bw" }],
+  calf: [{ id: "xdbcalf", name: "Dumbbell calf raise", kind: "db" }, { id: "xseatcalf", name: "Seated calf raise", kind: "lb" }],
+  bench: [{ id: "xdbbench", name: "Dumbbell bench press", kind: "db" }, { id: "xmachbench", name: "Machine chest press", kind: "lb" }],
+  pull: [{ id: "xlatpull", name: "Lat pulldown", kind: "lb" }, { id: "xinvrow", name: "Inverted row", kind: "bw" }],
+  pullbw: [{ id: "xlatpull", name: "Lat pulldown", kind: "lb" }, { id: "xinvrow", name: "Inverted row", kind: "bw" }],
+  row: [{ id: "xdbrow", name: "One-arm dumbbell row", kind: "db" }, { id: "xcablerow", name: "Seated cable row", kind: "lb" }],
+  incl: [{ id: "xdbbench", name: "Dumbbell bench press", kind: "db" }, { id: "xmachincl", name: "Machine incline press", kind: "lb" }],
+  lat: [{ id: "xcablelat", name: "Cable lateral raise", kind: "lb" }],
+  dip: [{ id: "xmachdip", name: "Machine dip", kind: "lb" }, { id: "xpushup", name: "Push-up", kind: "bw" }],
+  dipbw: [{ id: "xmachdip", name: "Machine dip", kind: "lb" }, { id: "xpushup", name: "Push-up", kind: "bw" }],
+  ohe: [{ id: "xpushdown", name: "Triceps pushdown", kind: "lb" }, { id: "xskull", name: "Skull crusher", kind: "lb" }],
+  icurl: [{ id: "xhammer", name: "Hammer curl", kind: "db" }, { id: "xcablecurl", name: "Cable curl", kind: "lb" }],
+  pcurl: [{ id: "xbarcurl", name: "Barbell curl", kind: "lb" }, { id: "xcablecurl", name: "Cable curl", kind: "lb" }],
+  scalf: [{ id: "xdbcalf", name: "Dumbbell calf raise", kind: "db" }, { id: "xcalfstand", name: "Standing calf raise", kind: "lb" }]
+};
+function altsFor(id) {
+  return SWAPS[id] || [];
+}
+function swapGuess(ex, alt) {
+  const src = ex.w || 0;
+  if (alt.kind === "bw" || alt.kind === "fixed") return 0;
+  if (src <= 0) return alt.kind === "db" ? 15 : 45;
+  if (alt.kind === ex.kind) return src;
+  if (ex.kind === "lb" && alt.kind === "db") return Math.max(5, floor5(src * 0.25));
+  if (ex.kind === "db" && alt.kind === "lb") return Math.max(5, r5(src * 2));
+  return Math.max(5, floor5(src * 0.5));
+}
+function swappedEx(ex, alt, c) {
+  const key = `${c.phase}:${alt.id}`;
+  const step = c.steps[key] || 0;
+  const anchor = c.anchors ? c.anchors[key] : void 0;
+  const anchored = anchor !== void 0;
+  const prog = alt.kind === "bw" ? "r" : "w";
+  let repsN = ex.repsN;
+  let w = null;
+  let load = "Bodyweight";
+  let baseW = 0;
+  if (prog === "r") {
+    repsN = Math.max(3, ex.repsN + step);
+    load = "Bodyweight";
+  } else {
+    const perf = !anchored && c.perf ? c.perf[alt.id] : void 0;
+    if (anchored) {
+      baseW = anchor;
+      w = Math.max(5, baseW + 5 * step);
+      if (c.deload) w = Math.max(5, r5(w * 0.9));
+      if (c.light) w = Math.max(5, r5(w * 0.9));
+    } else if (perf) {
+      baseW = fromPerf(perf, Math.max(1, ex.repsN));
+      w = baseW;
+      if (c.deload) w = Math.max(5, r5(w * 0.9));
+      if (c.light) w = Math.max(5, r5(w * 0.9));
+    } else {
+      baseW = swapGuess(ex, alt);
+      w = baseW;
+    }
+    load = alt.kind === "lb" ? `${w} lb` : alt.kind === "db" ? `${w} lb each hand` : `+${w} lb`;
+  }
+  const restSec = ex.restSec;
+  const rest = restSec >= 120 && restSec % 60 === 0 ? `${restSec / 60} min` : `${restSec} s`;
+  return {
+    id: alt.id,
+    name: alt.name,
+    sets: ex.sets,
+    repsN,
+    reps: `${repsN}${alt.perLeg ? "/leg" : ""}`,
+    load,
+    w,
+    baseW,
+    kind: alt.kind,
+    rest,
+    restSec,
+    note: `Instead of ${ex.name}.`,
+    prog,
+    perLeg: alt.perLeg,
+    anchored: prog === "w" && anchored,
+    planId: ex.planId || ex.id,
+    swappedFrom: ex.name
+  };
+}
+function applySwaps(list, swaps, c) {
+  const sw = swaps || {};
+  return list.map((ex) => {
+    const base = { ...ex, planId: ex.planId || ex.id };
+    const altId = sw[base.planId || base.id];
+    if (!altId) return base;
+    const alt = (SWAPS[base.planId || base.id] || []).find((a) => a.id === altId);
+    return alt ? swappedEx(base, alt, c) : base;
+  });
+}
+function loggedLifts(st) {
+  const map = {};
+  Object.keys(st.days).filter((d) => {
+    const x = st.days[d];
+    return x.status === "done" && !!x.planned;
+  }).sort().forEach((d) => {
+    const day = st.days[d];
+    (day.planned ? day.planned.ex : []).forEach((pe) => {
+      if (pe.kind !== "lb" && pe.kind !== "db" && pe.kind !== "add") return;
+      const sets = (day.final || {})[pe.id] || [];
+      const w = workingWeight(sets);
+      if (w === null) return;
+      let best = 0;
+      sets.forEach((s) => {
+        if (s.w && s.r > 0) best = Math.max(best, s.w * (1 + s.r / 30));
+      });
+      if (!map[pe.id]) map[pe.id] = { id: pe.id, name: pe.name, points: [] };
+      map[pe.id].name = pe.name;
+      map[pe.id].points.push({ date: d, w, e1: Math.round(best) });
+    });
+  });
+  return Object.keys(map).map((k) => map[k]).sort((a, b) => a.name.localeCompare(b.name));
 }
 function mk(o, c) {
   const step = c.steps[`${c.phase}:${o.id}`] || 0;
