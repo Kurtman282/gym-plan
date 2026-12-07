@@ -11,9 +11,11 @@ type Planned = { phase: Phase; deload: boolean; ex: PEx[]; run?: RunPlan };
 type Day = { status?: "done" | "skipped"; feel?: number; tags?: string[]; note?: string; light?: boolean; sauna?: boolean; pool?: boolean; session?: SKey; outcomes?: string[]; snap?: Snap; act?: Record<string, SetLog[]>; runIn?: Record<string, string>; planned?: Planned; final?: Record<string, FSet[]>; runAct?: RunAct };
 type Settings = { dl: number; benchW: number; benchR: number; row1: number; pull: number; pace: number; longBase: number; start: string; startPhase: Phase; saunaDefault: boolean; poolDefault: boolean };
 type State = { v: 2; settings: Settings; pushes: string[]; days: Record<string, Day>; steps: Record<string, number>; misses: Record<string, number>; runLv: Record<string, number> };
-type Ex = { id: string; name: string; sets: number; repsN: number; reps: string; load: string; w: number | null; baseW: number; kind: Kind; rest: string; restSec: number; note?: string; prog: "w" | "r" | "none"; perLeg?: boolean };
+type Ex = { id: string; name: string; sets: number; repsN: number; reps: string; load: string; w: number | null; baseW: number; kind: Kind; rest: string; restSec: number; note?: string; prog: "w" | "r" | "none"; perLeg?: boolean; anchored?: boolean };
 type MkOpts = { id: string; name: string; sets: number; reps: number; base: number; kind: Kind; rest: number; note?: string; perLeg?: boolean };
-type Ctx = { phase: Phase; steps: Record<string, number>; light: boolean; deload: boolean };
+type Perf = { w: number; reps: number };
+type Ctx = { phase: Phase; steps: Record<string, number>; light: boolean; deload: boolean; anchors?: Record<string, number>; perf?: Record<string, Perf> };
+type Prog = { steps: Record<string, number>; misses: Record<string, number>; anchors: Record<string, number>; perf: Record<string, Perf> };
 type Line = { title: string; detail: string };
 type Agg = { e1: Record<string, number>; top: Record<string, number>; pull?: number; vol: number; mi: number; sec: number };
 
@@ -55,7 +57,7 @@ function loadState(today: string): { s: State; ok: boolean } {
     const raw = ls.getItem(KEY) || ls.getItem("kurt-gym-plan-v1");
     if (raw) {
       const p = JSON.parse(raw) as State;
-      if (p && p.settings) s = { ...s, ...p, v: 2, settings: { ...s.settings, ...p.settings } };
+      if (p && p.settings) s = reconcile({ ...s, ...p, v: 2, settings: { ...s.settings, ...p.settings } });
     }
   } catch (e) {
     ok = false;
@@ -69,11 +71,28 @@ function sessionFor(date: string, st: State): SKey {
   return ORDER[mod(diff(start, date) - before, 7)];
 }
 
-function phaseFor(date: string, st: State): { phase: Phase; block: number; week: number; deload: boolean } {
-  const days = Math.max(0, diff(st.settings.start, date));
-  const block = Math.floor(days / 28);
+// Week/block/deload follow workouts actually completed. Pushes, skips, and
+// unlogged gaps do not use up a training week, so a missed week moves the
+// deload later by the same amount. Days from `asOf` forward are the upcoming
+// plan (assumed done) so looking ahead still shows a real schedule.
+function programSlot(date: string, st: State, asOf: string): number {
+  const start = st.settings.start;
+  if (!(date > start)) return 0;
+  let n = 0;
+  for (let d = start; d < date; d = addDays(d, 1)) {
+    if (st.pushes.indexOf(d) >= 0) continue;
+    const day = st.days[d];
+    if (day && day.status === "done") { n++; continue; }
+    if (d >= asOf && !(day && day.status === "skipped")) n++;
+  }
+  return n;
+}
+
+function phaseFor(date: string, st: State, asOf?: string): { phase: Phase; block: number; week: number; deload: boolean } {
+  const slot = programSlot(date, st, asOf || date);
+  const block = Math.floor(slot / 28);
   const other: Phase = st.settings.startPhase === "A" ? "B" : "A";
-  const week = Math.floor((days % 28) / 7) + 1;
+  const week = Math.floor((slot % 28) / 7) + 1;
   return { phase: block % 2 === 0 ? st.settings.startPhase : other, block: block + 1, week, deload: week === 4 };
 }
 
@@ -92,6 +111,147 @@ function isOff(d: Day): boolean {
   return (d.feel !== undefined && d.feel <= 2) || !!d.light || (d.tags || []).some((t: string) => OFF_TAGS.indexOf(t) >= 0);
 }
 
+// Weight he actually trained with: the one he logged on the most sets.
+// A tie keeps the earlier set, which is the weight he started at.
+function workingWeight(sets: { w: number | null }[]): number | null {
+  const ws = sets.map((s) => s.w).filter((w): w is number => w !== null && w > 0);
+  if (!ws.length) return null;
+  const counts: Record<number, number> = {};
+  ws.forEach((w) => { counts[w] = (counts[w] || 0) + 1; });
+  let best = ws[0];
+  let bestN = 0;
+  ws.forEach((w) => { const n = counts[w]; if (n > bestN) { bestN = n; best = w; } });
+  return r5(best);
+}
+
+function floor5(x: number): number {
+  return Math.floor((x + 1e-6) / 5) * 5;
+}
+
+// Turn a logged set into a conservative suggestion for a different rep target.
+function fromPerf(src: Perf, targetReps: number): number {
+  const reps = Math.max(1, src.reps);
+  const e1 = src.w * (1 + reps / 30);
+  return Math.max(5, floor5(e1 / (1 + targetReps / 30)));
+}
+
+function perfSource(id: string, perf: Record<string, Perf>): Perf | undefined {
+  if (perf[id]) return perf[id];
+  if (id === "dl") return perf.rdl;
+  if (id === "rdl") return perf.dl;
+  return undefined;
+}
+
+function suggestedBase(o: MkOpts, c: Ctx): { base: number; anchored: boolean } {
+  const key = `${c.phase}:${o.id}`;
+  const anchor = c.anchors && c.anchors[key];
+  if (anchor !== undefined) return { base: anchor, anchored: true };
+  if (o.kind === "bw" || o.kind === "fixed") return { base: r5(o.base), anchored: false };
+  const src = perfSource(o.id, c.perf || {});
+  if (src) return { base: fromPerf(src, o.reps), anchored: false };
+  return { base: r5(o.base), anchored: false };
+}
+
+function emptyProg(): Prog {
+  return { steps: {}, misses: {}, anchors: {}, perf: {} };
+}
+
+function settleBw(prog: Prog, k: string, pe: PEx, sets: FSet[], off: boolean): string {
+  const step = prog.steps[k] || 0;
+  const hit = sets.filter((x) => x.r >= pe.reps);
+  if (sets.length >= pe.sets && hit.length >= pe.sets) {
+    prog.misses[k] = 0;
+    prog.steps[k] = step + 1;
+    return `${pe.name}: hit it, next time ${pe.reps + 1} reps.`;
+  }
+  if (off) {
+    if (sets.length * 2 >= pe.sets) { prog.steps[k] = step + 1; return `${pe.name}: off day, progression kept.`; }
+    return `${pe.name}: off day, gentle hold.`;
+  }
+  prog.misses[k] = (prog.misses[k] || 0) + 1;
+  if (prog.misses[k] >= 2) { prog.steps[k] = step - 1; prog.misses[k] = 0; return `${pe.name}: missed twice on good days, back off 5 lb.`; }
+  return `${pe.name}: missed reps, repeat this weight next time.`;
+}
+
+// First logged session sets the baseline. Later sessions build from that,
+// and a miss repeats the weight he used rather than the old estimate.
+function settleWeight(prog: Prog, k: string, pe: PEx, sets: FSet[], off: boolean): string {
+  const logged = workingWeight(sets);
+  if (prog.anchors[k] === undefined) {
+    if (logged === null) return "";
+    prog.anchors[k] = logged;
+  }
+  const anchor = prog.anchors[k];
+  const step = prog.steps[k] || 0;
+  const prescribed = Math.max(5, anchor + 5 * step);
+  const hit = sets.filter((x) => x.r >= pe.reps && (x.w || 0) >= prescribed);
+  if (sets.length >= pe.sets && hit.length >= pe.sets) {
+    prog.misses[k] = 0;
+    const top = Math.max(prescribed, ...hit.map((x) => x.w || 0));
+    const next = top + 5;
+    prog.steps[k] = Math.round((next - anchor) / 5);
+    return `${pe.name}: hit it${top > prescribed ? ` (up to ${top})` : ""}, next time ${next} lb.`;
+  }
+  if (off) {
+    if (sets.length * 2 >= pe.sets) { prog.steps[k] = step + 1; return `${pe.name}: off day, progression kept.`; }
+    return `${pe.name}: off day, gentle hold.`;
+  }
+  prog.misses[k] = (prog.misses[k] || 0) + 1;
+  const used = logged === null ? prescribed : logged;
+  if (prog.misses[k] >= 2) {
+    const next = Math.max(5, used - 5);
+    prog.steps[k] = Math.round((next - anchor) / 5);
+    prog.misses[k] = 0;
+    return `${pe.name}: missed twice on good days, back off to ${next} lb.`;
+  }
+  prog.steps[k] = Math.round((used - anchor) / 5);
+  return `${pe.name}: missed reps, repeat ${used} lb next time.`;
+}
+
+function settleSession(prog: Prog, day: Day): string[] {
+  const lines: string[] = [];
+  if (!day.planned) return lines;
+  const planned = day.planned;
+  if (planned.deload) {
+    if (planned.ex.length) lines.push("Deload week: lift progression paused, it resumes next week.");
+    return lines;
+  }
+  if (day.light) {
+    if (planned.ex.length) lines.push("Lighter version: weights held for next time.");
+    return lines;
+  }
+  const off = isOff(day);
+  planned.ex.forEach((pe) => {
+    const sets = (day.final || {})[pe.id] || [];
+    if (pe.kind === "lb" || pe.kind === "db" || pe.kind === "add") {
+      const w = workingWeight(sets);
+      if (w !== null) {
+        const repsAt = sets.filter((s) => s.w !== null && r5(s.w) === w).map((s) => s.r);
+        prog.perf[pe.id] = { w, reps: repsAt.length ? Math.max(...repsAt) : pe.reps };
+      }
+    }
+    if (pe.kind === "fixed") return;
+    const k = `${planned.phase}:${pe.id}`;
+    const line = pe.kind === "bw" ? settleBw(prog, k, pe, sets, off) : settleWeight(prog, k, pe, sets, off);
+    if (line) lines.push(line);
+  });
+  return lines;
+}
+
+function deriveProgress(st: State): Prog {
+  const prog = emptyProg();
+  Object.keys(st.days).filter((d) => {
+    const x = st.days[d];
+    return x.status === "done" && !!x.planned;
+  }).sort().forEach((d) => { settleSession(prog, st.days[d]); });
+  return prog;
+}
+
+function reconcile(st: State): State {
+  const prog = deriveProgress(st);
+  return { ...st, steps: prog.steps, misses: prog.misses };
+}
+
 function mk(o: MkOpts, c: Ctx): Ex {
   const step = c.steps[`${c.phase}:${o.id}`] || 0;
   const sets = c.light || c.deload ? Math.max(2, o.sets - 1) : o.sets;
@@ -99,7 +259,9 @@ function mk(o: MkOpts, c: Ctx): Ex {
   let load = "";
   let w: number | null = null;
   let prog: "w" | "r" | "none" = "w";
-  const baseW = r5(o.base);
+  const sug = suggestedBase(o, c);
+  const baseW = sug.base;
+  const anchored = sug.anchored;
   if (o.kind === "bw") {
     repsN = Math.max(3, o.reps + step - (c.light ? 2 : 0));
     load = "Bodyweight";
@@ -116,7 +278,7 @@ function mk(o: MkOpts, c: Ctx): Ex {
     load = o.kind === "lb" ? `${x} lb` : o.kind === "db" ? `${x} lb each hand` : `+${x} lb`;
   }
   const rest = o.rest >= 120 ? `${o.rest / 60} min` : `${o.rest} s`;
-  return { id: o.id, name: o.name, sets, repsN, reps: `${repsN}${o.perLeg ? "/leg" : ""}`, load, w, baseW, kind: o.kind, rest, restSec: o.rest, note: o.note, prog, perLeg: o.perLeg };
+  return { id: o.id, name: o.name, sets, repsN, reps: `${repsN}${o.perLeg ? "/leg" : ""}`, load, w, baseW, kind: o.kind, rest, restSec: o.rest, note: o.note, prog, perLeg: o.perLeg, anchored };
 }
 
 function liftList(key: SKey, s: Settings, c: Ctx): Ex[] {

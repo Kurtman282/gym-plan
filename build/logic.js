@@ -55,7 +55,7 @@ function loadState(today) {
     const raw = ls.getItem(KEY) || ls.getItem("kurt-gym-plan-v1");
     if (raw) {
       const p = JSON.parse(raw);
-      if (p && p.settings) s = { ...s, ...p, v: 2, settings: { ...s.settings, ...p.settings } };
+      if (p && p.settings) s = reconcile({ ...s, ...p, v: 2, settings: { ...s.settings, ...p.settings } });
     }
   } catch (e) {
     ok = false;
@@ -67,11 +67,26 @@ function sessionFor(date, st) {
   const before = st.pushes.filter((p) => p >= start && p < date).length;
   return ORDER[mod(diff(start, date) - before, 7)];
 }
-function phaseFor(date, st) {
-  const days = Math.max(0, diff(st.settings.start, date));
-  const block = Math.floor(days / 28);
+function programSlot(date, st, asOf) {
+  const start = st.settings.start;
+  if (!(date > start)) return 0;
+  let n = 0;
+  for (let d = start; d < date; d = addDays(d, 1)) {
+    if (st.pushes.indexOf(d) >= 0) continue;
+    const day = st.days[d];
+    if (day && day.status === "done") {
+      n++;
+      continue;
+    }
+    if (d >= asOf && !(day && day.status === "skipped")) n++;
+  }
+  return n;
+}
+function phaseFor(date, st, asOf) {
+  const slot = programSlot(date, st, asOf || date);
+  const block = Math.floor(slot / 28);
   const other = st.settings.startPhase === "A" ? "B" : "A";
-  const week = Math.floor(days % 28 / 7) + 1;
+  const week = Math.floor(slot % 28 / 7) + 1;
   return { phase: block % 2 === 0 ? st.settings.startPhase : other, block: block + 1, week, deload: week === 4 };
 }
 function nextPending(from, st) {
@@ -87,6 +102,151 @@ function nextPending(from, st) {
 function isOff(d) {
   return d.feel !== void 0 && d.feel <= 2 || !!d.light || (d.tags || []).some((t) => OFF_TAGS.indexOf(t) >= 0);
 }
+function workingWeight(sets) {
+  const ws = sets.map((s) => s.w).filter((w) => w !== null && w > 0);
+  if (!ws.length) return null;
+  const counts = {};
+  ws.forEach((w) => {
+    counts[w] = (counts[w] || 0) + 1;
+  });
+  let best = ws[0];
+  let bestN = 0;
+  ws.forEach((w) => {
+    const n = counts[w];
+    if (n > bestN) {
+      bestN = n;
+      best = w;
+    }
+  });
+  return r5(best);
+}
+function floor5(x) {
+  return Math.floor((x + 1e-6) / 5) * 5;
+}
+function fromPerf(src, targetReps) {
+  const reps = Math.max(1, src.reps);
+  const e1 = src.w * (1 + reps / 30);
+  return Math.max(5, floor5(e1 / (1 + targetReps / 30)));
+}
+function perfSource(id, perf) {
+  if (perf[id]) return perf[id];
+  if (id === "dl") return perf.rdl;
+  if (id === "rdl") return perf.dl;
+  return void 0;
+}
+function suggestedBase(o, c) {
+  const key = `${c.phase}:${o.id}`;
+  const anchor = c.anchors && c.anchors[key];
+  if (anchor !== void 0) return { base: anchor, anchored: true };
+  if (o.kind === "bw" || o.kind === "fixed") return { base: r5(o.base), anchored: false };
+  const src = perfSource(o.id, c.perf || {});
+  if (src) return { base: fromPerf(src, o.reps), anchored: false };
+  return { base: r5(o.base), anchored: false };
+}
+function emptyProg() {
+  return { steps: {}, misses: {}, anchors: {}, perf: {} };
+}
+function settleBw(prog, k, pe, sets, off) {
+  const step = prog.steps[k] || 0;
+  const hit = sets.filter((x) => x.r >= pe.reps);
+  if (sets.length >= pe.sets && hit.length >= pe.sets) {
+    prog.misses[k] = 0;
+    prog.steps[k] = step + 1;
+    return `${pe.name}: hit it, next time ${pe.reps + 1} reps.`;
+  }
+  if (off) {
+    if (sets.length * 2 >= pe.sets) {
+      prog.steps[k] = step + 1;
+      return `${pe.name}: off day, progression kept.`;
+    }
+    return `${pe.name}: off day, gentle hold.`;
+  }
+  prog.misses[k] = (prog.misses[k] || 0) + 1;
+  if (prog.misses[k] >= 2) {
+    prog.steps[k] = step - 1;
+    prog.misses[k] = 0;
+    return `${pe.name}: missed twice on good days, back off 5 lb.`;
+  }
+  return `${pe.name}: missed reps, repeat this weight next time.`;
+}
+function settleWeight(prog, k, pe, sets, off) {
+  const logged = workingWeight(sets);
+  if (prog.anchors[k] === void 0) {
+    if (logged === null) return "";
+    prog.anchors[k] = logged;
+  }
+  const anchor = prog.anchors[k];
+  const step = prog.steps[k] || 0;
+  const prescribed = Math.max(5, anchor + 5 * step);
+  const hit = sets.filter((x) => x.r >= pe.reps && (x.w || 0) >= prescribed);
+  if (sets.length >= pe.sets && hit.length >= pe.sets) {
+    prog.misses[k] = 0;
+    const top = Math.max(prescribed, ...hit.map((x) => x.w || 0));
+    const next = top + 5;
+    prog.steps[k] = Math.round((next - anchor) / 5);
+    return `${pe.name}: hit it${top > prescribed ? ` (up to ${top})` : ""}, next time ${next} lb.`;
+  }
+  if (off) {
+    if (sets.length * 2 >= pe.sets) {
+      prog.steps[k] = step + 1;
+      return `${pe.name}: off day, progression kept.`;
+    }
+    return `${pe.name}: off day, gentle hold.`;
+  }
+  prog.misses[k] = (prog.misses[k] || 0) + 1;
+  const used = logged === null ? prescribed : logged;
+  if (prog.misses[k] >= 2) {
+    const next = Math.max(5, used - 5);
+    prog.steps[k] = Math.round((next - anchor) / 5);
+    prog.misses[k] = 0;
+    return `${pe.name}: missed twice on good days, back off to ${next} lb.`;
+  }
+  prog.steps[k] = Math.round((used - anchor) / 5);
+  return `${pe.name}: missed reps, repeat ${used} lb next time.`;
+}
+function settleSession(prog, day) {
+  const lines = [];
+  if (!day.planned) return lines;
+  const planned = day.planned;
+  if (planned.deload) {
+    if (planned.ex.length) lines.push("Deload week: lift progression paused, it resumes next week.");
+    return lines;
+  }
+  if (day.light) {
+    if (planned.ex.length) lines.push("Lighter version: weights held for next time.");
+    return lines;
+  }
+  const off = isOff(day);
+  planned.ex.forEach((pe) => {
+    const sets = (day.final || {})[pe.id] || [];
+    if (pe.kind === "lb" || pe.kind === "db" || pe.kind === "add") {
+      const w = workingWeight(sets);
+      if (w !== null) {
+        const repsAt = sets.filter((s) => s.w !== null && r5(s.w) === w).map((s) => s.r);
+        prog.perf[pe.id] = { w, reps: repsAt.length ? Math.max(...repsAt) : pe.reps };
+      }
+    }
+    if (pe.kind === "fixed") return;
+    const k = `${planned.phase}:${pe.id}`;
+    const line = pe.kind === "bw" ? settleBw(prog, k, pe, sets, off) : settleWeight(prog, k, pe, sets, off);
+    if (line) lines.push(line);
+  });
+  return lines;
+}
+function deriveProgress(st) {
+  const prog = emptyProg();
+  Object.keys(st.days).filter((d) => {
+    const x = st.days[d];
+    return x.status === "done" && !!x.planned;
+  }).sort().forEach((d) => {
+    settleSession(prog, st.days[d]);
+  });
+  return prog;
+}
+function reconcile(st) {
+  const prog = deriveProgress(st);
+  return { ...st, steps: prog.steps, misses: prog.misses };
+}
 function mk(o, c) {
   const step = c.steps[`${c.phase}:${o.id}`] || 0;
   const sets = c.light || c.deload ? Math.max(2, o.sets - 1) : o.sets;
@@ -94,7 +254,9 @@ function mk(o, c) {
   let load = "";
   let w = null;
   let prog = "w";
-  const baseW = r5(o.base);
+  const sug = suggestedBase(o, c);
+  const baseW = sug.base;
+  const anchored = sug.anchored;
   if (o.kind === "bw") {
     repsN = Math.max(3, o.reps + step - (c.light ? 2 : 0));
     load = "Bodyweight";
@@ -111,7 +273,7 @@ function mk(o, c) {
     load = o.kind === "lb" ? `${x} lb` : o.kind === "db" ? `${x} lb each hand` : `+${x} lb`;
   }
   const rest = o.rest >= 120 ? `${o.rest / 60} min` : `${o.rest} s`;
-  return { id: o.id, name: o.name, sets, repsN, reps: `${repsN}${o.perLeg ? "/leg" : ""}`, load, w, baseW, kind: o.kind, rest, restSec: o.rest, note: o.note, prog, perLeg: o.perLeg };
+  return { id: o.id, name: o.name, sets, repsN, reps: `${repsN}${o.perLeg ? "/leg" : ""}`, load, w, baseW, kind: o.kind, rest, restSec: o.rest, note: o.note, prog, perLeg: o.perLeg, anchored };
 }
 function liftList(key, s, c) {
   const A = c.phase === "A";
